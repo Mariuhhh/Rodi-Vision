@@ -12,7 +12,7 @@ function extractBrand(rawText = "") {
   return found ? found.charAt(0) + found.slice(1).toLowerCase() : "";
 }
 
-function compressImage(file, maxDim = 1280, quality = 0.8) {
+function compressImage(file, maxDim = 960, quality = 0.78) {
   return new Promise((resolve) => {
     if (!file || !file.type.startsWith("image/")) {
       resolve(file);
@@ -63,9 +63,9 @@ export function getFileUrl(filePath) {
   return `${API_URL}/api/pdf?path=${encodeURIComponent(filePath)}`;
 }
 
-// Nivel 2: Lectura del flanco
+// Nivel 2: Lectura cercana del flanco (admite capturas parciales)
 export async function analyzeSidewall(file) {
-  const lightFile = await compressImage(file, 1280, 0.8);
+  const lightFile = await compressImage(file, 960, 0.78);
   const formData = new FormData();
   formData.append("file", lightFile);
 
@@ -78,13 +78,16 @@ export async function analyzeSidewall(file) {
 
   const formattedSize = data.amplada_mm
     ? `${data.amplada_mm}/${data.perfil_pct} ${data.construccio || "R"}${data.llanta_polzades} ${data.index_carrega || ""}${data.codi_velocitat || ""}`.trim()
-    : data.codigo_raw;
+    : "";
+
+  const detectedAny = Boolean(
+    data.marca || data.model || data.amplada_mm || data.dot_raw
+  );
 
   return {
     brand: data.marca || extractBrand(data.codigo_raw),
     model: data.model || "",
-    confidence: data.amplada_mm ? "alta" : "mitjana",
-    _raw_specs: data,
+    confidence: detectedAny ? "alta" : "baixa",
     parsed: {
       raw_input: formattedSize,
       width_mm: data.amplada_mm,
@@ -96,6 +99,8 @@ export async function analyzeSidewall(file) {
       speed_rating: data.codi_velocitat,
       max_speed_kmh: data.velocitat_max_kmh,
       dot_code: data.dot_raw || "",
+      dot_week: data.dot_setmana,
+      dot_year: data.dot_any,
       age_years: data.antiguitat_anys,
       special_markings: data.marcatges_extra || [],
       valid: Boolean(data.amplada_mm),
@@ -105,7 +110,7 @@ export async function analyzeSidewall(file) {
 
 // Nivel 3: Medición del dibujo
 export async function analyzeTread(file) {
-  const lightFile = await compressImage(file, 1024, 0.78);
+  const lightFile = await compressImage(file, 960, 0.78);
   const formData = new FormData();
   formData.append("files", lightFile);
 
@@ -126,7 +131,7 @@ export async function analyzeTread(file) {
   };
 }
 
-// Nivel 4: Generación del informe PDF real de neumáticos
+// Nivel 4: Generación del informe PDF real usando el estado fusionado y editado
 export async function generateClientPdf(plate, tires) {
   const posMap = {
     FL: "davanter_esquerre",
@@ -141,8 +146,12 @@ export async function generateClientPdf(plate, tires) {
     const tr = t.tread;
 
     const specs = sw
-      ? sw._raw_specs || {
-          codigo_raw: `${sw.brand || ""} ${sw.model || ""} ${sw.parsed?.raw_input || ""}`.trim() || "Manual",
+      ? {
+          marca: sw.brand || null,
+          model: sw.model || null,
+          codigo_raw:
+            `${sw.brand || ""} ${sw.model || ""} ${sw.parsed?.raw_input || ""} ${sw.parsed?.dot_code || ""}`.trim() ||
+            "Manual",
           amplada_mm: sw.parsed?.width_mm ?? null,
           perfil_pct: sw.parsed?.aspect_ratio_pct ?? null,
           construccio: sw.parsed?.construction ?? "R",
@@ -152,6 +161,8 @@ export async function generateClientPdf(plate, tires) {
           codi_velocitat: sw.parsed?.speed_rating ?? null,
           velocitat_max_kmh: sw.parsed?.max_speed_kmh ?? null,
           dot_raw: sw.parsed?.dot_code || null,
+          dot_setmana: sw.parsed?.dot_week ?? null,
+          dot_any: sw.parsed?.dot_year ?? null,
           antiguitat_anys: sw.parsed?.age_years ?? null,
           avis_envelliment: (sw.parsed?.age_years ?? 0) >= 5,
           marcatges_extra: sw.parsed?.special_markings || [],
