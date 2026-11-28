@@ -108,11 +108,15 @@ export async function analyzeSidewall(file) {
   };
 }
 
-// Nivel 3: Medición del dibujo
-export async function analyzeTread(file) {
-  const lightFile = await compressImage(file, 960, 0.78);
+// Nivel 3: Medición del dibujo en local (Depth Anything V2 + calibración con amplada_mm)
+export async function analyzeTread(file, widthMm = null, roiWidthRatio = 0.72) {
+  const lightFile = await compressImage(file, 960, 0.82);
   const formData = new FormData();
   formData.append("files", lightFile);
+  if (widthMm) {
+    formData.append("width_mm", String(widthMm));
+  }
+  formData.append("roi_width_ratio", String(roiWidthRatio));
 
   const res = await fetch(`${API_URL}/api/level3`, {
     method: "POST",

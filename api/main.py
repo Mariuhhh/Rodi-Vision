@@ -2,7 +2,7 @@ import shutil
 import uuid
 from pathlib import Path
 from typing import List, Optional
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -62,10 +62,17 @@ def api_level2(file: UploadFile = File(...)):
 
 
 @app.post("/api/level3", response_model=TreadMeasurement)
-def api_level3(files: List[UploadFile] = File(...)):
+def api_level3(
+    files: List[UploadFile] = File(...),
+    width_mm: Optional[int] = Form(None),
+    roi_width_ratio: float = Form(0.72),
+):
     saved_paths = [str(_save_upload(f)) for f in files]
-    return measure_tread_depth(saved_paths)
-
+    return measure_tread_depth(
+        saved_paths,
+        width_mm=width_mm,
+        roi_width_ratio=roi_width_ratio,
+    )
 
 @app.post("/api/level4", response_model=ClientTireReport)
 def api_level4(req: ReportRequest):

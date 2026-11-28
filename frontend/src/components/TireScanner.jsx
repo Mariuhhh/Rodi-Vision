@@ -35,6 +35,8 @@ const SCAN_STEPS = [
   },
 ];
 
+const TREAD_ROI_WIDTH_RATIO = 0.72;
+
 function getTreadBadge(minMm) {
   if (minMm === null || minMm === undefined || Number.isNaN(minMm)) return null;
   if (minMm < 1.6) return { label: "IL·LEGAL (<1.6 mm)", cls: "bg-red-600 text-white" };
@@ -111,8 +113,8 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
   const [error, setError] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
 
-  // Estat de la càmera en directe amb visor discontinu
-  const [cameraOpen, setCameraOpen] = useState(false);
+  // cameraMode: null | "sidewall" | "tread"
+  const [cameraMode, setCameraMode] = useState(null);
   const [cameraError, setCameraError] = useState("");
   const [cameraToast, setCameraToast] = useState("");
   const videoRef = useRef(null);
@@ -121,6 +123,7 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
 
   const current = tires[selected];
   const step = SCAN_STEPS[activeStep] || SCAN_STEPS[0];
+  const detectedWidthMm = current.sidewall?.parsed?.width_mm || null;
 
   useEffect(() => {
     setError("");
@@ -128,9 +131,9 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
     setActiveStep(getNextPendingStep(tires[selected]?.sidewall));
   }, [selected]);
 
-  // Obrir i tancar el stream de vídeo quan s'obre/tanca el visor
+  // Obrir/tancar la càmera en directe quan canvia cameraMode
   useEffect(() => {
-    if (!cameraOpen) return;
+    if (!cameraMode) return;
 
     let cancelled = false;
     setCameraError("");
@@ -180,7 +183,7 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
         streamRef.current = null;
       }
     };
-  }, [cameraOpen]);
+  }, [cameraMode]);
 
   const updateTire = (pos, patch) => {
     setTires((prev) => ({
@@ -215,7 +218,7 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
         setStatusMsg(msg);
         if (fromLiveCamera) {
           setCameraToast(msg);
-          setTimeout(() => setCameraOpen(false), 900);
+          setTimeout(() => setCameraMode(null), 900);
         }
       } else if (stepDone && activeStep < SCAN_STEPS.length - 1) {
         const nextIdx = getNextPendingStep(nextSw);
@@ -242,8 +245,34 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
     }
   };
 
-  // Retalla exactament el rectangle groc discontinu del vídeo en directe
-  const captureFromLiveCamera = () => {
+  const processTreadFile = async (file, fromLiveCamera = false) => {
+    setError("");
+    setStatusMsg("");
+    if (fromLiveCamera) setCameraToast("");
+    setLoadingTread(true);
+
+    try {
+      const data = await analyzeTread(file, detectedWidthMm, TREAD_ROI_WIDTH_RATIO);
+      updateTire(selected, { tread: data });
+      const msg = `Dibuix mesurat: mínim ${data.min_depth_mm.toFixed(1)} mm (${
+        detectedWidthMm ? `calibrat amb ${detectedWidthMm} mm` : "amplada 205 mm per defecte"
+      }).`;
+      setStatusMsg(msg);
+      if (fromLiveCamera) {
+        setCameraToast(msg);
+        setTimeout(() => setCameraMode(null), 900);
+      }
+    } catch (err) {
+      const msg = "No s'ha pogut mesurar el dibuix. Prova amb més llum o edita els mm a mà.";
+      if (fromLiveCamera) setCameraToast(msg);
+      else setError(msg);
+    } finally {
+      setLoadingTread(false);
+    }
+  };
+
+  // Captura del Flanc: retalla el rectangle groc discontinu
+  const captureSidewallFromCamera = () => {
     const video = videoRef.current;
     const box = guideBoxRef.current;
     if (!video || !box || !video.videoWidth || !video.videoHeight) return;
@@ -253,19 +282,15 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
     const vw = video.videoWidth;
     const vh = video.videoHeight;
 
-    // Compensa object-cover per saber quins píxels reals corresponen al rectangle
     const scale = Math.max(vRect.width / vw, vRect.height / vh);
-    const renderedW = vw * scale;
-    const renderedH = vh * scale;
-    const offsetX = (renderedW - vRect.width) / 2;
-    const offsetY = (renderedH - vRect.height) / 2;
+    const offsetX = (vw * scale - vRect.width) / 2;
+    const offsetY = (vh * scale - vRect.height) / 2;
 
     let sx = (bRect.left - vRect.left + offsetX) / scale;
     let sy = (bRect.top - vRect.top + offsetY) / scale;
     let sw = bRect.width / scale;
     let sh = bRect.height / scale;
 
-    // Afegim un 15% de marge de seguretat per no tallar lletres a la vora
     const padX = sw * 0.15;
     const padY = sh * 0.2;
     sx = Math.max(0, sx - padX);
@@ -293,6 +318,44 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
     );
   };
 
+  // Captura del Dibuix: retalla exactament el viewport visible perquè el 72% coincideixi amb les 2 línies
+  const captureTreadFromCamera = () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) return;
+
+    const vRect = video.getBoundingClientRect();
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+
+    const scale = Math.max(vRect.width / vw, vRect.height / vh);
+    const offsetX = (vw * scale - vRect.width) / 2;
+    const offsetY = (vh * scale - vRect.height) / 2;
+
+    const sx = offsetX / scale;
+    const sy = offsetY / scale;
+    const sw = vRect.width / scale;
+    const sh = vRect.height / scale;
+
+    const maxOutDim = 960;
+    const outScale = Math.max(sw, sh) > maxOutDim ? maxOutDim / Math.max(sw, sh) : 1;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(sw * outScale);
+    canvas.height = Math.round(sh * outScale);
+
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return;
+        const file = new File([blob], "tread_depth.jpg", { type: "image/jpeg" });
+        processTreadFile(file, true);
+      },
+      "image/jpeg",
+      0.85
+    );
+  };
+
   const handleSidewallFileInput = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -300,20 +363,11 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
     e.target.value = "";
   };
 
-  const handleTreadPhoto = async (e) => {
+  const handleTreadFileInput = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setError("");
-    setLoadingTread(true);
-    try {
-      const data = await analyzeTread(file);
-      updateTire(selected, { tread: data });
-    } catch (err) {
-      setError("No s'ha pogut mesurar el dibuix. Pots introduir els mm a mà.");
-    } finally {
-      setLoadingTread(false);
-      e.target.value = "";
-    }
+    await processTreadFile(file, false);
+    e.target.value = "";
   };
 
   const initManualSidewall = () => {
@@ -374,67 +428,74 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
   };
 
   const badge = getTreadBadge(current.tread?.min_depth_mm);
+  const isBusy = loadingSidewall || loadingTread;
 
   return (
     <div className="space-y-4">
-      {/* MODAL DE CÀMERA EN DIRECTE AMB RECTANGLE GROC DISCONTINU */}
-      {cameraOpen && (
+      {/* MODAL DE CÀMERA EN DIRECTE (FLANC O DIBUIX) */}
+      {cameraMode && (
         <div className="fixed inset-0 z-50 bg-black flex flex-col">
-          {/* Capçalera del visor */}
+          {/* Capçalera */}
           <div className="relative z-20 bg-black/80 px-4 pt-4 pb-3 space-y-2.5 border-b border-white/10">
             <div className="flex items-center justify-between">
               <div>
                 <div className="text-[10px] font-bold uppercase tracking-wider text-rodi-yellow">
-                  {current.label} · Lector en directe
+                  {current.label} ·{" "}
+                  {cameraMode === "sidewall" ? "Lector Flanc" : "Escàner 3D Profunditat"}
                 </div>
-                <div className="text-sm font-extrabold text-white">{step.title}</div>
+                <div className="text-sm font-extrabold text-white">
+                  {cameraMode === "sidewall"
+                    ? step.title
+                    : `Calibració automàtica (${detectedWidthMm ? `${detectedWidthMm} mm` : "205 mm per defecte"})`}
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => setCameraOpen(false)}
+                onClick={() => setCameraMode(null)}
                 className="w-8 h-8 rounded-full bg-white/15 text-white font-bold flex items-center justify-center"
               >
                 ✕
               </button>
             </div>
 
-            {/* Passos clicables dins la càmera */}
-            <div className="grid grid-cols-3 gap-1.5">
-              {SCAN_STEPS.map((s, idx) => {
-                const done = getStepStatus(current.sidewall, s.id);
-                const isCurrent = idx === activeStep;
-                return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => {
-                      setCameraToast("");
-                      setActiveStep(idx);
-                    }}
-                    className={`py-1 rounded-md text-[11px] font-extrabold border transition-all ${
-                      isCurrent
-                        ? "bg-rodi-yellow text-rodi-dark border-rodi-yellow"
-                        : done
-                        ? "bg-emerald-600/80 text-white border-emerald-400"
-                        : "bg-white/10 text-slate-300 border-white/20"
-                    }`}
-                  >
-                    {done ? "✓ " : `${idx + 1}. `}
-                    {s.short}
-                  </button>
-                );
-              })}
-            </div>
+            {cameraMode === "sidewall" && (
+              <div className="grid grid-cols-3 gap-1.5">
+                {SCAN_STEPS.map((s, idx) => {
+                  const done = getStepStatus(current.sidewall, s.id);
+                  const isCurrent = idx === activeStep;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => {
+                        setCameraToast("");
+                        setActiveStep(idx);
+                      }}
+                      className={`py-1 rounded-md text-[11px] font-extrabold border transition-all ${
+                        isCurrent
+                          ? "bg-rodi-yellow text-rodi-dark border-rodi-yellow"
+                          : done
+                          ? "bg-emerald-600/80 text-white border-emerald-400"
+                          : "bg-white/10 text-slate-300 border-white/20"
+                      }`}
+                    >
+                      {done ? "✓ " : `${idx + 1}. `}
+                      {s.short}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {/* Àrea de vídeo + overlay fosc + rectangle groc discontinu */}
+          {/* Àrea de vídeo + guies */}
           <div className="relative flex-1 overflow-hidden bg-slate-950 flex items-center justify-center">
             {cameraError ? (
               <div className="p-6 text-center space-y-3 max-w-xs">
                 <p className="text-xs text-red-300 font-medium leading-relaxed">{cameraError}</p>
                 <button
                   type="button"
-                  onClick={() => setCameraOpen(false)}
+                  onClick={() => setCameraMode(null)}
                   className="px-4 py-2 rounded-lg bg-rodi-yellow text-rodi-dark font-extrabold text-xs"
                 >
                   Tornar enrere
@@ -450,72 +511,118 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
                   className="absolute inset-0 w-full h-full object-cover"
                 />
 
-                {/* Guia central amb ombra fosca al voltant */}
-                <div className="relative z-10 w-full flex flex-col items-center px-4 pointer-events-none">
-                  <span className="mb-2 px-2.5 py-0.5 rounded-full bg-rodi-yellow text-rodi-dark text-[10px] font-black tracking-wider uppercase shadow">
-                    {step.badgeText}
-                  </span>
+                {cameraMode === "sidewall" ? (
+                  /* GUIA FLANC: Rectangle horitzontal discontinu */
+                  <div className="relative z-10 w-full flex flex-col items-center px-4 pointer-events-none">
+                    <span className="mb-2 px-2.5 py-0.5 rounded-full bg-rodi-yellow text-rodi-dark text-[10px] font-black tracking-wider uppercase shadow">
+                      {step.badgeText}
+                    </span>
 
-                  <div
-                    ref={guideBoxRef}
-                    className={`${step.boxClass} rounded-xl border-[3px] border-dashed border-rodi-yellow transition-all duration-200 flex items-center justify-center`}
-                    style={{ boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.62)" }}
-                  >
-                    {loadingSidewall && (
-                      <div className="bg-black/70 px-3 py-1.5 rounded-lg flex items-center gap-2">
-                        <div className="w-4 h-4 border-2 border-rodi-yellow border-t-transparent rounded-full animate-spin" />
-                        <span className="text-xs font-extrabold text-rodi-yellow">
-                          Llegint...
-                        </span>
+                    <div
+                      ref={guideBoxRef}
+                      className={`${step.boxClass} rounded-xl border-[3px] border-dashed border-rodi-yellow transition-all duration-200 flex items-center justify-center`}
+                      style={{ boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.62)" }}
+                    >
+                      {loadingSidewall && (
+                        <div className="bg-black/70 px-3 py-1.5 rounded-lg flex items-center gap-2">
+                          <div className="w-4 h-4 border-2 border-rodi-yellow border-t-transparent rounded-full animate-spin" />
+                          <span className="text-xs font-extrabold text-rodi-yellow">
+                            Llegint...
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <p className="mt-3 text-center text-xs font-semibold text-white bg-black/60 px-3 py-1.5 rounded-lg max-w-xs">
+                      {step.hint}
+                    </p>
+
+                    {cameraToast && (
+                      <div className="mt-2 bg-emerald-600/95 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow">
+                        {cameraToast}
                       </div>
                     )}
                   </div>
+                ) : (
+                  /* GUIA DIBUIX: 2 línies verticals discontínues al 72% per alinear les vores del pneumàtic */
+                  /* GUIA DIBUIX: Mira enfocada al testimoni TWI (1.6 mm) a 35°-45° */
+                  <div className="relative z-10 w-full flex flex-col items-center px-4 pointer-events-none">
+                    <span className="mb-2 px-2.5 py-0.5 rounded-full bg-rodi-yellow text-rodi-dark text-[10px] font-black tracking-wider uppercase shadow">
+                      ENFOCA EL TESTIMONI TWI (1.6 MM) · ANGLE 35°–45°
+                    </span>
 
-                  <p className="mt-3 text-center text-xs font-semibold text-white bg-black/60 px-3 py-1.5 rounded-lg max-w-xs">
-                    {step.hint}
-                  </p>
-
-                  {cameraToast && (
-                    <div className="mt-2 bg-emerald-600/95 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow">
-                      {cameraToast}
+                    <div
+                      className="w-[82%] h-52 rounded-2xl border-[3px] border-dashed border-rodi-yellow flex flex-col items-center justify-center relative"
+                      style={{ boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.55)" }}
+                    >
+                      {loadingTread ? (
+                        <div className="bg-black/75 px-3 py-1.5 rounded-lg flex items-center gap-2">
+                          <div className="w-4 h-4 border-2 border-rodi-yellow border-t-transparent rounded-full animate-spin" />
+                          <span className="text-xs font-extrabold text-rodi-yellow">
+                            Analitzant TWI...
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="w-12 h-12 rounded-full border-2 border-white/80 flex items-center justify-center">
+                          <div className="w-2 h-2 rounded-full bg-rodi-yellow" />
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
+
+                    <p className="mt-3 text-center text-xs font-semibold text-white bg-black/70 px-3 py-1.5 rounded-lg max-w-xs">
+                      Inclina el mòbil a 35°–45° mirant dins del solc amb el pont TWI ben il·luminat (10–15 cm).
+                    </p>
+
+                    {cameraToast && (
+                      <div className="mt-2 bg-emerald-600/95 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow">
+                        {cameraToast}
+                      </div>
+                    )}
+                  </div>
+                )}
               </>
             )}
           </div>
 
-          {/* Barra inferior de controls del visor */}
+          {/* Barra inferior */}
           {!cameraError && (
             <div className="relative z-20 bg-black/90 px-4 py-4 flex items-center justify-between gap-3 border-t border-white/10">
-              <button
-                type="button"
-                disabled={loadingSidewall}
-                onClick={() => {
-                  setCameraToast("");
-                  setActiveStep((prev) => (prev + 1) % SCAN_STEPS.length);
-                }}
-                className="px-3.5 py-3 rounded-xl bg-white/10 text-white text-xs font-bold"
-              >
-                Saltar →
-              </button>
+              {cameraMode === "sidewall" && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    setCameraToast("");
+                    setActiveStep((prev) => (prev + 1) % SCAN_STEPS.length);
+                  }}
+                  className="px-3.5 py-3 rounded-xl bg-white/10 text-white text-xs font-bold"
+                >
+                  Saltar →
+                </button>
+              )}
 
               <button
                 type="button"
-                disabled={loadingSidewall}
-                onClick={captureFromLiveCamera}
+                disabled={isBusy}
+                onClick={
+                  cameraMode === "sidewall" ? captureSidewallFromCamera : captureTreadFromCamera
+                }
                 className={`flex-1 py-3.5 rounded-xl font-black text-sm shadow-lg transition-all ${
-                  loadingSidewall
+                  isBusy
                     ? "bg-slate-600 text-slate-300"
                     : "bg-rodi-yellow text-rodi-dark active:scale-95"
                 }`}
               >
-                {loadingSidewall ? "Analitzant..." : `📷 Capturar ${step.short}`}
+                {isBusy
+                  ? "Processant..."
+                  : cameraMode === "sidewall"
+                  ? `📷 Capturar ${step.short}`
+                  : "📏 Mesurar Profunditat 3D"}
               </button>
 
               <button
                 type="button"
-                onClick={() => setCameraOpen(false)}
+                onClick={() => setCameraMode(null)}
                 className="px-3.5 py-3 rounded-xl bg-emerald-600 text-white text-xs font-extrabold"
               >
                 Fet
@@ -623,7 +730,6 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
           </span>
         </div>
 
-        {/* Selector de pas */}
         <div className="grid grid-cols-3 gap-1.5">
           {SCAN_STEPS.map((s, idx) => {
             const done = getStepStatus(current.sidewall, s.id);
@@ -651,24 +757,22 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
           })}
         </div>
 
-        {/* Botó principal: obre el lector amb càmera en directe i rectangle groc */}
         <button
           type="button"
-          onClick={() => setCameraOpen(true)}
-          disabled={loadingSidewall}
+          onClick={() => setCameraMode("sidewall")}
+          disabled={isBusy}
           className="w-full flex items-center justify-center gap-2 py-3.5 px-4 rounded-xl font-extrabold text-sm bg-rodi-yellow hover:bg-rodi-yellowHover text-rodi-dark shadow-sm transition-colors"
         >
           <span>🎯 Obrir Lector amb Càmera ({step.short})</span>
         </button>
 
-        {/* Opció alternativa: pujar foto de galeria */}
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <label className="text-xs font-semibold text-rodi-blue underline cursor-pointer">
             {loadingSidewall ? "Analitzant foto..." : "O pujar foto de la galeria"}
             <input
               type="file"
               accept="image/*"
-              disabled={loadingSidewall}
+              disabled={isBusy}
               onChange={handleSidewallFileInput}
               className="hidden"
             />
@@ -747,7 +851,7 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
         )}
       </div>
 
-      {/* BLOC 2: PROFUNDITAT DEL DIBUIX */}
+      {/* BLOC 2: PROFUNDITAT DEL DIBUIX (SENSE MONEDA · DEPTH ANYTHING V2) */}
       <div className="bg-white rounded-xl p-4 shadow-sm border border-slate-200 space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="font-extrabold text-rodi-blue text-sm">2. Profunditat del Dibuix (mm)</h3>
@@ -759,25 +863,31 @@ export default function TireScanner({ tires, setTires, onGoToReport }) {
         </div>
 
         <p className="text-[11px] bg-blue-50 text-rodi-blue px-2.5 py-1.5 rounded-md font-medium">
-          💡 Col·loca una moneda d'1 € al solc i fes la foto inclinada a 35°–45° amb bona llum.
+          📐 Sense moneda: enfoca un solc amb el <strong>testimoni TWI (1,6 mm)</strong> en angle
+          de 35°–45° i bona llum.
         </p>
 
-        <label
-          className={`w-full flex items-center justify-center gap-2 py-3 px-4 rounded-lg font-extrabold text-sm cursor-pointer transition-colors shadow-sm ${
-            loadingTread
-              ? "bg-slate-300 text-slate-600 cursor-wait"
-              : "bg-rodi-blue hover:bg-rodi-dark text-white"
-          }`}
+        <button
+          type="button"
+          onClick={() => setCameraMode("tread")}
+          disabled={isBusy}
+          className="w-full flex items-center justify-center gap-2 py-3.5 px-4 rounded-xl font-extrabold text-sm bg-rodi-blue hover:bg-rodi-dark text-white shadow-sm transition-colors"
         >
-          <span>{loadingTread ? "Mesurant solcs..." : "📏 Fer / Pujar foto del Dibuix"}</span>
-          <input
-            type="file"
-            accept="image/*"
-            disabled={loadingTread}
-            onChange={handleTreadPhoto}
-            className="hidden"
-          />
-        </label>
+          <span>{loadingTread ? "Calculant relleu 3D..." : "📏 Obrir Escàner 3D del Dibuix"}</span>
+        </button>
+
+        <div className="pt-0.5">
+          <label className="text-xs font-semibold text-rodi-blue underline cursor-pointer">
+            {loadingTread ? "Processant..." : "O pujar foto del dibuix de la galeria"}
+            <input
+              type="file"
+              accept="image/*"
+              disabled={isBusy}
+              onChange={handleTreadFileInput}
+              className="hidden"
+            />
+          </label>
+        </div>
 
         <div className="grid grid-cols-3 gap-2 pt-1">
           {[
