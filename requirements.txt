@@ -1,0 +1,11 @@
+﻿fastapi
+uvicorn
+python-multipart
+pydantic
+opencv-python-headless
+numpy
+pillow
+google-genai
+python-dotenv
+fpdf2
+pytest
