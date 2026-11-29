@@ -89,5 +89,13 @@ def api_level5(file: UploadFile = File(...)):
 def get_pdf(path: str):
     pdf_path = Path(path)
     if not pdf_path.exists():
-        return {"error": "PDF no encontrado"}
-    return FileResponse(path=str(pdf_path), media_type="application/pdf", filename=pdf_path.name)
+        return {"error": "Archivo no encontrado"}
+    ext = pdf_path.suffix.lower()
+    media_types = {
+        ".pdf": "application/pdf",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+    }
+    media_type = media_types.get(ext, "application/octet-stream")
+    return FileResponse(path=str(pdf_path), media_type=media_type, filename=pdf_path.name)

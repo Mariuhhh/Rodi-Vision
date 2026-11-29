@@ -19,10 +19,14 @@ CANDIDATE_MODELS = [
 ]
 
 
-def _optimize_contents(contents: List[Any]) -> List[Any]:
+def _optimize_contents(
+    contents: List[Any],
+    max_image_size: int | None = None,
+    jpeg_quality: int | None = None,
+) -> List[Any]:
     image_count = sum(1 for item in contents if isinstance(item, Image.Image))
-    max_size = 640 if image_count > 3 else 900
-    jpeg_quality = 65 if image_count > 3 else 72
+    max_size = max_image_size or (800 if image_count > 3 else 960)
+    quality = jpeg_quality or (74 if image_count > 3 else 78)
 
     optimized = []
     for item in contents:
@@ -30,7 +34,7 @@ def _optimize_contents(contents: List[Any]) -> List[Any]:
             img = item.convert("RGB")
             img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
             optimized.append(
                 types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
             )
@@ -44,8 +48,10 @@ def call_gemini_structured(
     schema: Type[BaseModel],
     models: List[str] = CANDIDATE_MODELS,
     timeout_ms: int = 22000,
+    max_image_size: int | None = None,
+    jpeg_quality: int | None = None,
 ) -> BaseModel:
-    prepared_contents = _optimize_contents(contents)
+    prepared_contents = _optimize_contents(contents, max_image_size=max_image_size, jpeg_quality=jpeg_quality,)
     http_opts = {"timeout": timeout_ms}
     if hasattr(types, "HttpRetryOptions"):
         http_opts["retry_options"] = types.HttpRetryOptions(attempts=1)
